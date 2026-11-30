@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1](https://github.com/chetto1983/whatsapp-mcp/compare/v0.3.0...v0.3.1) (2026-11-30)
+
+
+### Miscellaneous Chores
+
+* **deps:** let dependency bumps cut a release, and release today's as 0.3.1 ([39964c8](https://github.com/chetto1983/whatsapp-mcp/commit/39964c80c8801e07efe643d6d6792639a0fd52ba))
+
 ## [0.3.0](https://github.com/chetto1983/whatsapp-mcp/compare/v0.2.1...v0.3.0) (2026-11-10)
 
 
