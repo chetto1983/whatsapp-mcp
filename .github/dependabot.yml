@@ -1,3 +1,6 @@
+# A bump to the image's own dependencies (uv, gomod) is a fix(deps) commit, so
+# release-please cuts a patch release for it and Aura's Dependabot sees a new
+# version tag to pin. Action bumps change no image byte and stay chore(ci).
 version: 2
 updates:
   - package-ecosystem: "uv"
@@ -15,7 +18,7 @@ updates:
         patterns:
           - "*"
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "fix(deps)"
 
   - package-ecosystem: "gomod"
     directory: "/whatsapp-bridge"
@@ -32,7 +35,7 @@ updates:
         patterns:
           - "*"
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "fix(deps)"
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -49,4 +52,4 @@ updates:
         patterns:
           - "*"
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "chore(ci)"
