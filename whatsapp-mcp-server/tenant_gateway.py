@@ -40,6 +40,41 @@ def _forward_output(stream: IO[bytes], prefix: str) -> None:
         sys.stderr.flush()
 
 
+DEFAULT_SUPERVISE_SEC = 300
+
+
+def supervise_interval() -> int:
+    raw = os.getenv("WHATSAPP_GATEWAY_SUPERVISE_SEC", "").strip()
+    if not raw:
+        return DEFAULT_SUPERVISE_SEC
+    try:
+        interval = int(raw)
+    except ValueError as exc:
+        raise ValueError("WHATSAPP_GATEWAY_SUPERVISE_SEC must be a whole number of seconds") from exc
+    if interval <= 0:
+        raise ValueError("WHATSAPP_GATEWAY_SUPERVISE_SEC must be positive")
+    return interval
+
+
+def paired_tenants(root: Path) -> list[str]:
+    """Identities whose store holds a whatsmeow session (store/whatsapp.db), in a stable order."""
+    tenants = root / "tenants"
+    if not tenants.is_dir():
+        return []
+    paired = []
+    for entry in sorted(tenants.iterdir()):
+        if not (entry / "store" / "whatsapp.db").is_file():
+            continue
+        try:
+            identity = normalize_identity(entry.name)
+        except ValueError:
+            continue
+        # A non-canonical spelling would start a second store beside this one.
+        if identity == entry.name:
+            paired.append(identity)
+    return paired
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
@@ -76,6 +111,25 @@ class RuntimeRegistry:
             runtime = self._start(canonical)
             self._runtimes[canonical] = runtime
             return runtime
+
+    def running(self, identity: str) -> bool:
+        with self._lock:
+            runtime = self._runtimes.get(normalize_identity(identity))
+            return runtime is not None and runtime.process.poll() is None
+
+    def ensure_paired(self) -> None:
+        """Start the bridge of every paired tenant that is not running.
+
+        A bridge receives only while it runs. Until 2026-12-01 one started on the first request
+        for its tenant, so every container restart left the account offline until the agent next
+        used a WhatsApp tool (Aura's lab VM had not stored a message for a week).
+        """
+        for identity in paired_tenants(self.root):
+            try:
+                self.get(identity)
+            except (RuntimeError, OSError) as exc:
+                sys.stderr.write(f"whatsapp-gateway: tenant {identity[:8]} did not start: {exc}\n")
+                sys.stderr.flush()
 
     def _start(self, identity: str) -> TenantRuntime:
         tenant_root = self.root / "tenants" / identity
@@ -133,6 +187,13 @@ class RuntimeRegistry:
                 runtime.process.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
                 runtime.process.kill()
+
+
+def supervise(registry: RuntimeRegistry, interval: float, stop: threading.Event) -> None:
+    """Keep every paired tenant's bridge running: check at once, then every interval seconds."""
+    while not stop.is_set():
+        registry.ensure_paired()
+        stop.wait(interval)
 
 
 class TenantGatewayHandler(BaseHTTPRequestHandler):
@@ -200,6 +261,7 @@ def main() -> None:
     root.mkdir(parents=True, exist_ok=True)
     migrate_from_environment(root)
     token = bridge_token()
+    interval = supervise_interval()
     binary = Path(os.getenv("WHATSAPP_BRIDGE_BINARY", "/usr/local/bin/whatsapp-bridge")).resolve()
     if not binary.is_file():
         raise SystemExit(f"WhatsApp bridge binary not found: {binary}")
@@ -215,10 +277,15 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
+    stop_supervising = threading.Event()
+    supervisor = threading.Thread(target=supervise, args=(registry, interval, stop_supervising), daemon=True)
+    supervisor.start()
     try:
         server.serve_forever()
     finally:
         server.server_close()
+        stop_supervising.set()
+        supervisor.join(timeout=5)
         registry.close()
 
 
