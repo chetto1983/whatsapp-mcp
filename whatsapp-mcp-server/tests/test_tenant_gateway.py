@@ -1,9 +1,13 @@
 import sys
+import threading
 import time
 
-from tenant_gateway import RuntimeRegistry
+import pytest
+
+from tenant_gateway import DEFAULT_SUPERVISE_SEC, RuntimeRegistry, paired_tenants, supervise, supervise_interval
 
 TEST_IDENTITY = "11111111-1111-4111-8111-111111111111"
+BROKEN_IDENTITY = "22222222-2222-4222-8222-222222222222"
 TEST_BRIDGE_TOKEN = "bridge-token-for-tests"
 
 # A stand-in for the Go bridge: it says something, then answers /api/status the way
@@ -21,6 +25,8 @@ class Status(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+if "{BROKEN_IDENTITY}" in os.getcwd():
+    sys.exit(1)
 print("qr_timeout: QR codes stopped before the pairing finished", flush=True)
 HTTPServer(("127.0.0.1", int(os.environ["WHATSAPP_BRIDGE_PORT"])), Status).serve_forever()
 """
@@ -45,3 +51,102 @@ def test_a_bridge_says_what_it_does_in_the_container_log(tmp_path, capfd):
         registry.close()
 
     assert f"whatsapp-bridge[{TEST_IDENTITY[:8]}]: qr_timeout: QR codes stopped" in err
+
+
+def _fake_bridge(tmp_path):
+    binary = tmp_path / "fake-bridge"
+    binary.write_text(FAKE_BRIDGE)
+    binary.chmod(0o755)
+    return binary
+
+
+def _pair(root, identity):
+    store = root / "tenants" / identity / "store"
+    store.mkdir(parents=True)
+    (store / "whatsapp.db").write_bytes(b"")
+
+
+def test_paired_tenants_are_the_stores_that_hold_a_session(tmp_path):
+    root = tmp_path / "root"
+    _pair(root, TEST_IDENTITY)
+    (root / "tenants" / BROKEN_IDENTITY / "store").mkdir(parents=True)
+    _pair(root, "not-a-uuid")
+
+    assert paired_tenants(root) == [TEST_IDENTITY]
+
+
+def test_paired_tenants_of_an_empty_root_is_empty(tmp_path):
+    assert paired_tenants(tmp_path / "missing") == []
+
+
+# On Aura's lab VM (2026-12-01) a bridge ran only after an MCP call reached the gateway, so every
+# container restart left the paired account offline until the agent next used a WhatsApp tool:
+# messages.db had not been written for a week, and the first read after a restart saw stale chats.
+def test_a_paired_tenant_runs_without_a_request(tmp_path):
+    root = tmp_path / "root"
+    _pair(root, TEST_IDENTITY)
+    registry = RuntimeRegistry(root, _fake_bridge(tmp_path), TEST_BRIDGE_TOKEN)
+    try:
+        registry.ensure_paired()
+        assert registry.running(TEST_IDENTITY)
+        runtime = registry.get(TEST_IDENTITY)
+        first_pid = runtime.process.pid
+
+        runtime.process.kill()
+        runtime.process.wait(timeout=5)
+        assert not registry.running(TEST_IDENTITY)
+        registry.ensure_paired()
+
+        assert registry.running(TEST_IDENTITY)
+        assert registry.get(TEST_IDENTITY).process.pid != first_pid
+    finally:
+        registry.close()
+
+
+def test_one_tenant_that_cannot_start_does_not_keep_the_others_offline(tmp_path, capfd):
+    root = tmp_path / "root"
+    _pair(root, BROKEN_IDENTITY)
+    _pair(root, TEST_IDENTITY)
+    registry = RuntimeRegistry(root, _fake_bridge(tmp_path), TEST_BRIDGE_TOKEN)
+    try:
+        registry.ensure_paired()
+        assert registry.running(TEST_IDENTITY)
+        assert not registry.running(BROKEN_IDENTITY)
+    finally:
+        registry.close()
+
+    assert f"whatsapp-gateway: tenant {BROKEN_IDENTITY[:8]} did not start" in capfd.readouterr().err
+
+
+def test_supervise_checks_at_once_and_stops_when_asked(tmp_path):
+    root = tmp_path / "root"
+    _pair(root, TEST_IDENTITY)
+    registry = RuntimeRegistry(root, _fake_bridge(tmp_path), TEST_BRIDGE_TOKEN)
+    stop = threading.Event()
+    worker = threading.Thread(target=supervise, args=(registry, 3600, stop))
+    try:
+        worker.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not registry.running(TEST_IDENTITY):
+            time.sleep(0.05)
+        assert registry.running(TEST_IDENTITY)
+    finally:
+        stop.set()
+        worker.join(timeout=5)
+        registry.close()
+
+    assert not worker.is_alive()
+
+
+def test_supervise_interval_defaults_to_five_minutes(monkeypatch):
+    monkeypatch.delenv("WHATSAPP_GATEWAY_SUPERVISE_SEC", raising=False)
+    assert supervise_interval() == DEFAULT_SUPERVISE_SEC == 300
+    monkeypatch.setenv("WHATSAPP_GATEWAY_SUPERVISE_SEC", "60")
+    assert supervise_interval() == 60
+
+
+@pytest.mark.parametrize("raw", ["0", "-5", "five", "1.5"])
+def test_supervise_interval_refuses_a_value_that_is_not_a_positive_whole_second(monkeypatch, raw):
+    monkeypatch.setenv("WHATSAPP_GATEWAY_SUPERVISE_SEC", raw)
+    with pytest.raises(ValueError, match="WHATSAPP_GATEWAY_SUPERVISE_SEC"):
+        supervise_interval()

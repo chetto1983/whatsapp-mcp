@@ -383,6 +383,7 @@ Copy `.env.example` to `.env` and configure as needed:
 | `WHATSAPP_STORE_ROOT`  | `../whatsapp-bridge/store`               | Persistent root containing `tenants/<uuid>/store` |
 | `WHATSAPP_MIGRATION_TENANT_ID` | none | Explicit UUID that owns a pre-upgrade singleton `store`; required only for that one-shot move |
 | `WHATSAPP_GATEWAY_PORT` | `8081`                                  | Authenticated tenant gateway port            |
+| `WHATSAPP_GATEWAY_SUPERVISE_SEC` | `300` | How often the gateway starts the bridge of every paired tenant (`store/whatsapp.db` present) that is not running; it also checks once at startup, so a restart reconnects without waiting for a request |
 | `WHATSAPP_API_URL`     | `http://localhost:8081/api`              | Internal tenant gateway URL                  |
 | `WHATSAPP_BRIDGE_TOKEN` | none                                    | Required bearer shared only by MCP and gateway |
 | `MCP_OAUTH_ISSUER` | `http://localhost:9080` | Authorization-server issuer |
