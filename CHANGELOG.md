@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4](https://github.com/chetto1983/whatsapp-mcp/compare/v0.3.3...v0.3.4) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** update whatsmeow to 2e60410 ([4b2344d](https://github.com/chetto1983/whatsapp-mcp/commit/4b2344d0be061231dda560510e2f38f66126dc27))
+* **deps:** update whatsmeow to 2e60410 ([739b489](https://github.com/chetto1983/whatsapp-mcp/commit/739b4891ad28cebda37ab1c13bcf9989fe255869))
+
 ## [0.3.3](https://github.com/chetto1983/whatsapp-mcp/compare/v0.3.2...v0.3.3) (2026-12-01)
 
 
