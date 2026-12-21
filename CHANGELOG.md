@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6](https://github.com/chetto1983/whatsapp-mcp/compare/v0.3.5...v0.3.6) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** update the bridge to whatsmeow a05cc9d and current Go modules ([#28](https://github.com/chetto1983/whatsapp-mcp/issues/28)) ([55852f4](https://github.com/chetto1983/whatsapp-mcp/commit/55852f487f04a9fa9a638a487a561ead6e220d7a))
+* **deps:** update the MCP server's lock to mcp 2.4.0 ([#29](https://github.com/chetto1983/whatsapp-mcp/issues/29)) ([a3f1b95](https://github.com/chetto1983/whatsapp-mcp/commit/a3f1b9562c9cca695a86e6fe53a184c7bce3ac24))
+
 ## [0.3.5](https://github.com/chetto1983/whatsapp-mcp/compare/v0.3.4...v0.3.5) (2026-12-21)
 
 
