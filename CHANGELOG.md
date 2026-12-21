@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5](https://github.com/chetto1983/whatsapp-mcp/compare/v0.3.4...v0.3.5) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** build the bridge with Go 1.27.5 and golang.org/x/net v0.65.0 ([#26](https://github.com/chetto1983/whatsapp-mcp/issues/26)) ([5c8b638](https://github.com/chetto1983/whatsapp-mcp/commit/5c8b638c3ffcd3554265c0565ce66a3f4498975c))
+
 ## [0.3.4](https://github.com/chetto1983/whatsapp-mcp/compare/v0.3.3...v0.3.4) (2026-12-09)
 
 
