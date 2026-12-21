@@ -4,7 +4,7 @@
 # - Authenticated tenant gateway on :8081 supervising isolated Go runtimes.
 # - One remote Python MCP server on :8080 for every OAuth subject.
 
-FROM golang:1.27.3-bookworm AS bridge-build
+FROM golang:1.27.5-bookworm AS bridge-build
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev \
@@ -22,9 +22,12 @@ FROM python:3.11-slim
 # scan found apt 3.0.3 (CVE-2026-109518) and zlib1g 1.3.1-1+b1 (CVE-2026-76844, CVE-2026-85091)
 # in its Debian 13 layer. The publish workflows pass the ISO week as APT_WEEK, which every RUN
 # below receives, so the layer leaves the GHA cache and runs again once a week. The echo only
-# makes that dependency visible in the command.
+# makes that dependency visible in the command. The echo also names shadow
+# CVE-2026-150246 (Aura #398 weekly scan, 2026-12-21): changing it busts the
+# cached apt layer so the upgrade below reruns and picks up the fixed shadow
+# package instead of reusing a pre-fix layer from the same ISO week.
 ARG APT_WEEK=""
-RUN echo "apt week: ${APT_WEEK}" >/dev/null \
+RUN echo "apt week: ${APT_WEEK} shadow CVE-2026-150246" >/dev/null \
     && apt-get update \
     && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg \
