@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0](https://github.com/chetto1983/whatsapp-mcp/compare/v0.3.6...v0.4.0) (2026-12-23)
+
+
+### Features
+
+* **mcp:** declare what each tool does, and report a failed send as an error ([d3391be](https://github.com/chetto1983/whatsapp-mcp/commit/d3391be7dcc572dfa91aac381b619ff7500e71de))
+
+
+### Bug Fixes
+
+* **bridge:** say whether a send that failed can have gone out ([374af55](https://github.com/chetto1983/whatsapp-mcp/commit/374af55a9ae5c5825f9ecb0f24b45ee19cc6408d))
+* stop a send at its time limit, and keep its errors out of the log ([1c2a8af](https://github.com/chetto1983/whatsapp-mcp/commit/1c2a8af8731b111a47031264937682ea70a9805b))
+
 ## [0.3.6](https://github.com/chetto1983/whatsapp-mcp/compare/v0.3.5...v0.3.6) (2026-12-21)
 
 
