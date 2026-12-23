@@ -311,8 +311,8 @@ failure with an MCP tool error whose text is one JSON object:
   gave no clear answer, so the message may have gone out. Check the chat before
   sending it again.
 
-The message never repeats the recipient or the text. A send has five minutes to
-finish, enough for a 100 MB file at 5.4 Mbit/s; after that its effect is unknown.
+The message never repeats the recipient or the text. A send, upload included, has
+just under five minutes. The bridge then stops, and hands nothing more to WhatsApp.
 
 The four tools also declare, in `_meta`, which arguments name who receives the
 message (`recipient_fields`) and which are its text (`message_fields`, empty

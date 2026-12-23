@@ -133,8 +133,8 @@ async def _failure(tool: str, arguments: dict, mode: str = "auto") -> dict:
 # --- What the tools declare -------------------------------------------------
 
 
-async def _tools_on_the_wire(monkeypatch, protocol: str) -> dict[str, dict]:
-    """The raw JSON of `tools/list` over streamable HTTP, by tool name."""
+async def _over_http(monkeypatch, protocol: str, method: str, **params) -> dict:
+    """The raw JSON result of one request over streamable HTTP, as a remote client gets it."""
 
     async def verify(_self, _token):
         return AccessToken(
@@ -151,9 +151,10 @@ async def _tools_on_the_wire(monkeypatch, protocol: str) -> dict[str, dict]:
         "Accept": "application/json, text/event-stream",
         "MCP-Protocol-Version": protocol,
     }
-    params = {}
     if protocol == "2026-07-28":
-        headers["Mcp-Method"] = "tools/list"
+        headers["Mcp-Method"] = method
+        if "name" in params:
+            headers["Mcp-Name"] = params["name"]
         params["_meta"] = {
             "io.modelcontextprotocol/protocolVersion": protocol,
             "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "0"},
@@ -165,10 +166,15 @@ async def _tools_on_the_wire(monkeypatch, protocol: str) -> dict[str, dict]:
         response = await http.post(
             "http://127.0.0.1:8080/mcp",
             headers=headers,
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": params},
+            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         )
     assert response.status_code == 200, response.text
-    return {tool["name"]: tool for tool in response.json()["result"]["tools"]}
+    return response.json()["result"]
+
+
+async def _tools_on_the_wire(monkeypatch, protocol: str) -> dict[str, dict]:
+    listed = await _over_http(monkeypatch, protocol, "tools/list")
+    return {tool["name"]: tool for tool in listed["tools"]}
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
@@ -206,9 +212,12 @@ async def test_every_tool_has_its_own_short_title(monkeypatch):
     tools = await _tools_on_the_wire(monkeypatch, "2026-07-28")
 
     titles = {name: tool["title"] for name, tool in tools.items()}
-    assert titles["send_message"] == "Send a message"
     assert len(set(titles.values())) == len(titles) == 15
     assert max(map(len, titles.values())) <= 32
+    # A client lists these beside a mail server's, which also sends messages and has contacts.
+    assert titles["send_message"] == "Send a WhatsApp message"
+    for name in ("list_messages", "search_contacts", "get_contact"):
+        assert "WhatsApp" in titles[name], name
 
 
 # --- A send that worked -----------------------------------------------------
@@ -232,6 +241,32 @@ async def test_a_reaction_sent_keeps_its_result(bridge, media):
     result = await _call("send_reaction", _arguments("send_reaction", media))
 
     assert result.structured_content == {"success": True, "message": "Reaction sent"}
+
+
+# --- A send that failed, as a remote client reads it -------------------------
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ({"code": "not_connected", "effect": "none"}, ("rejected", "not_connected", "none")),
+        ({"code": "timed_out", "effect": "unknown"}, ("error", "unconfirmed", "unknown")),
+    ],
+)
+async def test_a_failed_send_over_http(monkeypatch, bridge, media, protocol, answer, expected):
+    bridge.status, bridge.body = 500, {"success": False, "message": f"{DM}: {TEXT}"} | answer
+
+    result = await _over_http(
+        monkeypatch, protocol, "tools/call", name="send_message", arguments=_arguments("send_message", media)
+    )
+
+    assert result["isError"] is True
+    [block] = result["content"]
+    envelope = json.loads(block["text"])
+    assert (envelope["outcome"], envelope["code"], envelope["effect"]) == expected
+    assert len(bridge.requests) == 1
+    assert TEXT not in json.dumps(result) and PHONE not in json.dumps(result)
 
 
 # --- Nothing went out -------------------------------------------------------

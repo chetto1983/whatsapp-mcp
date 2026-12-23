@@ -17,10 +17,11 @@ WHATSAPP_API_BASE_URL = os.getenv("WHATSAPP_API_URL", "http://localhost:8081/api
 # arrives first; the bridge itself gives a media download 60 s to write.
 DOWNLOAD_TIMEOUT_SECONDS = 70
 
-# The same ladder for a send, a step above the gateway's 305 s and the bridge's 300 s. The
-# bridge answers only when WhatsApp has the message: whatsmeow waits up to 75 s for the
-# recipient's address and 75 s for the server's receipt, which leaves 150 s to upload, enough
-# for a 100 MB file at 5.4 Mbit/s. A lower limit would call a file that did go out unconfirmed.
+# The same ladder for a send, a step above the gateway's 305 s and the bridge's 300 s, which
+# is a chosen ceiling. The bridge answers only when WhatsApp has the message, and each of
+# whatsmeow's questions to the server may alone take 75 s: at the 60 s and 65 s these two had,
+# a message that did go out was called unconfirmed. The bridge stops its own work at 290 s
+# and hands nothing to WhatsApp after that.
 SEND_TIMEOUT_SECONDS = 310
 
 # The statuses the bridge and the gateway answer before they try to send anything.

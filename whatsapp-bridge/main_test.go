@@ -308,7 +308,7 @@ func TestResolveRecipientJIDResolvesPhoneToCachedLID(t *testing.T) {
 		lidByPN: map[types.JID]types.JID{phoneJID: lidJID},
 	})
 
-	got, err := resolveRecipientJID(client, phoneJID.User)
+	got, err := resolveRecipientJID(t.Context(), client, phoneJID.User)
 	if err != nil {
 		t.Fatalf("resolveRecipientJID returned error: %v", err)
 	}

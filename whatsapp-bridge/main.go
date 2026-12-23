@@ -1121,7 +1121,7 @@ func handleMessageRevoke(messageStore *MessageStore, msg *waProto.Message, chatJ
 
 // resolveRecipientJID parses a phone number or JID string and resolves PN -> LID
 // for personal chats before sending.
-func resolveRecipientJID(client *whatsmeow.Client, recipient string) (types.JID, error) {
+func resolveRecipientJID(ctx context.Context, client *whatsmeow.Client, recipient string) (types.JID, error) {
 	var recipientJID types.JID
 	var err error
 
@@ -1141,7 +1141,6 @@ func resolveRecipientJID(client *whatsmeow.Client, recipient string) (types.JID,
 	// WhatsApp is migrating to LID-based addressing; messages sent to the
 	// phone JID silently fail for migrated contacts.
 	if recipientJID.Server == types.DefaultUserServer {
-		ctx := context.Background()
 		lid, lidErr := client.Store.LIDs.GetLIDForPN(ctx, recipientJID)
 		if lidErr == nil && !lid.IsEmpty() {
 			fmt.Println("Resolved the recipient to its LID")
@@ -1149,11 +1148,11 @@ func resolveRecipientJID(client *whatsmeow.Client, recipient string) (types.JID,
 		} else {
 			// Cache miss or cache error — ask the WhatsApp server.
 			if lidErr != nil {
-				fmt.Printf("Warning: LID cache lookup failed: %s, falling back to server\n", logSafe(lidErr.Error()))
+				fmt.Printf("Warning: LID cache lookup failed (%T), falling back to server\n", lidErr)
 			}
-			info, infoErr := client.GetUserInfo(ctx, []types.JID{recipientJID})
+			info, infoErr := lookUpUser(client, ctx, []types.JID{recipientJID})
 			if infoErr != nil {
-				fmt.Printf("Warning: server LID lookup failed: %s\n", logSafe(infoErr.Error()))
+				fmt.Printf("Warning: server LID lookup failed (%T)\n", infoErr)
 			} else if userInfo, ok := info[recipientJID]; ok && !userInfo.LID.IsEmpty() {
 				fmt.Println("Resolved the recipient to its LID via server")
 				recipientJID = userInfo.LID
@@ -1165,8 +1164,8 @@ func resolveRecipientJID(client *whatsmeow.Client, recipient string) (types.JID,
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, mediaData []byte, quotedMsgID string, quotedSenderJID string, quotedContent string) SendMessageResponse {
-	if !client.IsConnected() {
+func sendWhatsAppMessage(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, mediaData []byte, quotedMsgID string, quotedSenderJID string, quotedContent string) SendMessageResponse {
+	if !clientConnected(client) {
 		return notSent("not_connected", "Not connected to WhatsApp")
 	}
 
@@ -1191,7 +1190,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	// under @s.whatsapp.net (matches what list_chats / list_messages expect).
 	storageJID := settingsLookupJID
 
-	recipientJID, err := resolveRecipientJID(client, recipient)
+	recipientJID, err := resolveRecipientJID(ctx, client, recipient)
 	if err != nil {
 		return notSent("invalid_recipient", err.Error())
 	}
@@ -1205,7 +1204,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		mediaType, mimeType, _ := classifyMediaPath(mediaPath)
 
 		// Upload media to WhatsApp servers
-		resp, err := client.Upload(context.Background(), mediaData, mediaType)
+		resp, err := uploadMedia(client, ctx, mediaData, mediaType)
 		if err != nil {
 			return notSent("media_not_uploaded", fmt.Sprintf("Error uploading media: %v", err))
 		}
@@ -1285,14 +1284,14 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		// Only text quoting is supported; quoting media messages is not exposed
 		// because the quoted preview on the recipient's device requires the
 		// original media's key/URL, which is not available to the API caller.
-		ctx := &waProto.ContextInfo{
+		quote := &waProto.ContextInfo{
 			StanzaID:      proto.String(quotedMsgID),
 			Participant:   proto.String(quotedSenderJID),
 			QuotedMessage: &waProto.Message{Conversation: proto.String(quotedContent)},
 		}
 		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{
 			Text:        proto.String(message),
-			ContextInfo: ctx,
+			ContextInfo: quote,
 		}
 	} else {
 		msg.Conversation = proto.String(message)
@@ -1311,7 +1310,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	}
 
 	// Send message
-	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
+	resp, err := sendToWhatsApp(client, ctx, recipientJID, msg)
 
 	if err != nil {
 		code, effect := sendErrorEffect(err)
@@ -2292,6 +2291,8 @@ func newRESTMuxWithClientGetter(getClient func() *whatsmeow.Client, messageStore
 		}
 		client := currentClient()
 		allowLongSend(w)
+		ctx, cancel := sendContext()
+		defer cancel()
 
 		fmt.Printf("→ /api/send from=%q user_agent=%q\n", r.RemoteAddr, r.UserAgent())
 
@@ -2335,8 +2336,8 @@ func newRESTMuxWithClientGetter(getClient func() *whatsmeow.Client, messageStore
 		fmt.Printf("→ /api/send message_len=%d has_media=%v\n", len(req.Message), resolvedMediaPath != "")
 
 		// Send the message
-		result := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, resolvedMediaPath, mediaData, req.QuotedMessageID, req.QuotedSenderJID, req.QuotedContent)
-		fmt.Printf("← /api/send success=%v code=%q status=%q\n", result.Success, result.Code, logSafe(result.Message))
+		result := sendWhatsAppMessage(ctx, client, messageStore, req.Recipient, req.Message, resolvedMediaPath, mediaData, req.QuotedMessageID, req.QuotedSenderJID, req.QuotedContent)
+		fmt.Printf("← /api/send success=%v code=%q\n", result.Success, result.Code)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
@@ -2357,6 +2358,8 @@ func newRESTMuxWithClientGetter(getClient func() *whatsmeow.Client, messageStore
 		}
 		client := currentClient()
 		allowLongSend(w)
+		ctx, cancel := sendContext()
+		defer cancel()
 		var req ReactRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Recipient == "" || req.MessageID == "" || req.Emoji == nil {
 			http.Error(w, "recipient, message_id, and emoji are required", http.StatusBadRequest)
@@ -2391,15 +2394,15 @@ func newRESTMuxWithClientGetter(getClient func() *whatsmeow.Client, messageStore
 			}
 			senderJID = chatJID
 		}
-		if !client.IsConnected() {
+		if !clientConnected(client) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Not connected to WhatsApp", "code": "not_connected", "effect": effectNone})
 			return
 		}
 		msg := client.BuildReaction(chatJID, senderJID, req.MessageID, *req.Emoji)
 		w.Header().Set("Content-Type", "application/json")
-		if _, err := client.SendMessage(context.Background(), chatJID, msg); err != nil {
+		if _, err := sendToWhatsApp(client, ctx, chatJID, msg); err != nil {
 			code, effect := sendErrorEffect(err)
-			fmt.Printf("← /api/react code=%q error=%q\n", code, logSafe(err.Error()))
+			fmt.Printf("← /api/react success=false code=%q\n", code)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": code, "effect": effect})
 			return
 		}

@@ -45,7 +45,7 @@ def _forward_output(stream: IO[bytes], prefix: str) -> None:
 DEFAULT_SUPERVISE_SEC = 300
 
 # How long a tenant's bridge has to answer: a step above its own write timeouts, 60 s and, for
-# a send, 300 s. whatsapp_actions.py says where the 300 s comes from.
+# a send, 300 s. whatsapp_actions.py says why a send has more.
 REQUEST_TIMEOUT_SECONDS = 65
 SEND_TIMEOUT_SECONDS = 305
 _SEND_PATHS = frozenset({"/api/send", "/api/react"})

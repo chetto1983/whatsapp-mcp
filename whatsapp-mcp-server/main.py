@@ -93,7 +93,7 @@ def sends(*message_fields: str) -> dict[str, Any]:
     return {"recipient_fields": ["recipient"], "message_fields": list(message_fields)}
 
 
-@apps.tool(resource_uri=CLIENT_URI, meta=openai_alias(CLIENT_URI), title="Read messages", annotations=READS)
+@apps.tool(resource_uri=CLIENT_URI, meta=openai_alias(CLIENT_URI), title="Read WhatsApp messages", annotations=READS)
 def list_messages(
     after: str | None = None,
     before: str | None = None,
@@ -177,7 +177,7 @@ mcp = WhatsAppServer(
 )
 
 
-@mcp.tool(title="Search contacts", annotations=READS)
+@mcp.tool(title="Search WhatsApp contacts", annotations=READS)
 def search_contacts(query: str) -> list[dict[str, Any]]:
     """Search WhatsApp contacts by name or phone number.
 
@@ -188,7 +188,7 @@ def search_contacts(query: str) -> list[dict[str, Any]]:
     return contacts
 
 
-@mcp.tool(title="Read a contact", annotations=READS)
+@mcp.tool(title="Read a WhatsApp contact", annotations=READS)
 def get_contact(
     identifier: str | None = None,
     phone_number: str | None = None,
@@ -346,7 +346,7 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> dic
     }
 
 
-@mcp.tool(title="Send a message", annotations=SENDS, meta=sends("message"))
+@mcp.tool(title="Send a WhatsApp message", annotations=SENDS, meta=sends("message"))
 def send_message(
     recipient: str,
     message: str,
