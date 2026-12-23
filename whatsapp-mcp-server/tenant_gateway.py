@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import signal
 import socket
@@ -20,6 +21,7 @@ import requests
 
 from store_migration import migrate_from_environment
 from tenant_context import TENANT_ID_HEADER, normalize_identity, store_root
+from tool_errors import never_connected
 
 
 def bridge_token() -> str:
@@ -41,6 +43,12 @@ def _forward_output(stream: IO[bytes], prefix: str) -> None:
 
 
 DEFAULT_SUPERVISE_SEC = 300
+
+# How long a tenant's bridge has to answer: a step above its own write timeouts, 60 s and, for
+# a send, 300 s. whatsapp_actions.py says where the 300 s comes from.
+REQUEST_TIMEOUT_SECONDS = 65
+SEND_TIMEOUT_SECONDS = 305
+_SEND_PATHS = frozenset({"/api/send", "/api/react"})
 
 
 def supervise_interval() -> int:
@@ -211,10 +219,11 @@ class TenantGatewayHandler(BaseHTTPRequestHandler):
         sys.stderr.write("whatsapp-gateway: " + format % args + "\n")
 
     def _proxy(self) -> None:
-        if urlsplit(self.path).path == "/healthz":
+        path = urlsplit(self.path).path
+        if path == "/healthz":
             self._write(200, b'{"status":"ok"}', "application/json")
             return
-        if not urlsplit(self.path).path.startswith("/api/"):
+        if not path.startswith("/api/"):
             self._write(404, b"Not found", "text/plain")
             return
         if not self._authorized():
@@ -225,23 +234,37 @@ class TenantGatewayHandler(BaseHTTPRequestHandler):
             return
         try:
             identity = normalize_identity(self.headers.get(TENANT_ID_HEADER))
-            runtime = self.registry.get(identity)
             body_size = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(body_size) if body_size else None
-            response = requests.request(
-                self.command,
-                runtime.api_url + urlsplit(self.path).path.removeprefix("/api"),
-                data=body,
-                headers={"Authorization": f"Bearer {self.token}", "Content-Type": self.headers.get("Content-Type", "")},
-                timeout=65,
-            )
-            self._write(
-                response.status_code, response.content, response.headers.get("Content-Type", "application/json")
-            )
         except ValueError as exc:
             self._write(400, str(exc).encode(), "text/plain")
-        except (RuntimeError, requests.RequestException) as exc:
-            self._write(503, str(exc).encode(), "text/plain")
+            return
+        body = self.rfile.read(body_size) if body_size else None
+        try:
+            runtime = self.registry.get(identity)
+        except (RuntimeError, OSError) as exc:
+            self._unavailable(exc, forwarded=False)
+            return
+        try:
+            response = requests.request(
+                self.command,
+                runtime.api_url + path.removeprefix("/api"),
+                data=body,
+                headers={"Authorization": f"Bearer {self.token}", "Content-Type": self.headers.get("Content-Type", "")},
+                timeout=SEND_TIMEOUT_SECONDS if path in _SEND_PATHS else REQUEST_TIMEOUT_SECONDS,
+            )
+        except requests.RequestException as exc:
+            self._unavailable(exc, forwarded=not never_connected(exc))
+            return
+        self._write(response.status_code, response.content, response.headers.get("Content-Type", "application/json"))
+
+    def _unavailable(self, exc: Exception, *, forwarded: bool) -> None:
+        """Answer 503, saying whether the bridge may have acted on the request it did not answer."""
+        answer = {
+            "error": str(exc),
+            "code": "unconfirmed" if forwarded else "bridge_unavailable",
+            "effect": "unknown" if forwarded else "none",
+        }
+        self._write(503, json.dumps(answer).encode(), "application/json")
 
     def _authorized(self) -> bool:
         supplied = self.headers.get("Authorization", "")

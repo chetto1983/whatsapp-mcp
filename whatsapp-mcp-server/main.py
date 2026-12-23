@@ -1,6 +1,6 @@
 """The WhatsApp MCP server.
 
-Fourteen tools over the bridge's SQLite store and REST API. Two of them —
+Fifteen tools over the bridge's SQLite store and REST API. Two of them —
 `list_messages` and `list_chats` — are additionally bound to MCP Apps views
 (`apps_ui`), so a host that negotiated `io.modelcontextprotocol/ui` renders a
 transcript or a chat index instead of a wall of JSON. Every host receives the
@@ -17,14 +17,14 @@ import signal
 import sys
 from typing import Any
 
-from mcp.server.mcpserver import MCPServer
-from mcp_types import CallToolResult
+from mcp_types import CallToolResult, ToolAnnotations
 
 import media_files
 from apps_ui import CLIENT_URI, build_apps, openai_alias
 from mcp_config import resolve_run_kwargs, resolve_transport
 from mcp_security import JWTTokenVerifier, OAuthConfig, auth_settings
 from tenant_context import SubjectTenantMiddleware
+from tool_errors import WhatsAppServer
 from whatsapp import (
     get_chat as whatsapp_get_chat,
 )
@@ -77,8 +77,23 @@ from whatsapp import (
 # extension framework (SEP-2133), not a style choice.
 apps = build_apps()
 
+# What each tool does, for a client that decides from this whether to ask first. Reads and
+# downloads stay inside the account's own chats; a send reaches someone and cannot be undone.
+READS = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+SAVES = ToolAnnotations(destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+SENDS = ToolAnnotations(destructive_hint=True, open_world_hint=True)
 
-@apps.tool(resource_uri=CLIENT_URI, meta=openai_alias(CLIENT_URI))
+
+def sends(*message_fields: str) -> dict[str, Any]:
+    """The `_meta` of a tool that sends: the arguments that name who gets it, and those that are its text.
+
+    A client may let the person correct the text before it goes; an empty list says that this
+    send has none.
+    """
+    return {"recipient_fields": ["recipient"], "message_fields": list(message_fields)}
+
+
+@apps.tool(resource_uri=CLIENT_URI, meta=openai_alias(CLIENT_URI), title="Read messages", annotations=READS)
 def list_messages(
     after: str | None = None,
     before: str | None = None,
@@ -127,7 +142,7 @@ def list_messages(
     return messages
 
 
-@apps.tool(resource_uri=CLIENT_URI, meta=openai_alias(CLIENT_URI))
+@apps.tool(resource_uri=CLIENT_URI, meta=openai_alias(CLIENT_URI), title="List chats", annotations=READS)
 def list_chats(
     query: str | None = None,
     limit: int = 50,
@@ -153,7 +168,7 @@ def list_chats(
 
 
 oauth_config = OAuthConfig.from_environment()
-mcp = MCPServer(
+mcp = WhatsAppServer(
     "whatsapp",
     extensions=[apps],
     auth=auth_settings(oauth_config),
@@ -162,7 +177,7 @@ mcp = MCPServer(
 )
 
 
-@mcp.tool()
+@mcp.tool(title="Search contacts", annotations=READS)
 def search_contacts(query: str) -> list[dict[str, Any]]:
     """Search WhatsApp contacts by name or phone number.
 
@@ -173,7 +188,7 @@ def search_contacts(query: str) -> list[dict[str, Any]]:
     return contacts
 
 
-@mcp.tool()
+@mcp.tool(title="Read a contact", annotations=READS)
 def get_contact(
     identifier: str | None = None,
     phone_number: str | None = None,
@@ -264,7 +279,7 @@ def get_contact(
     }
 
 
-@mcp.tool()
+@mcp.tool(title="Read a chat", annotations=READS)
 def get_chat(chat_jid: str, include_last_message: bool = True) -> dict[str, Any]:
     """Get WhatsApp chat metadata by JID.
 
@@ -276,7 +291,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> dict[str, Any]
     return chat
 
 
-@mcp.tool()
+@mcp.tool(title="Find the chat with a contact", annotations=READS)
 def get_direct_chat_by_contact(sender_phone_number: str) -> dict[str, Any]:
     """Get WhatsApp chat metadata by sender phone number.
 
@@ -287,7 +302,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> dict[str, Any]:
     return chat
 
 
-@mcp.tool()
+@mcp.tool(title="List a contact's chats", annotations=READS)
 def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> list[dict[str, Any]]:
     """Get all WhatsApp chats involving the contact.
 
@@ -300,7 +315,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> list[dict[str
     return chats
 
 
-@mcp.tool()
+@mcp.tool(title="Last message with a contact", annotations=READS)
 def get_last_interaction(jid: str) -> dict[str, Any]:
     """Get most recent WhatsApp message involving the contact.
 
@@ -314,7 +329,7 @@ def get_last_interaction(jid: str) -> dict[str, Any]:
     return message if message else {}
 
 
-@mcp.tool()
+@mcp.tool(title="Read around a message", annotations=READS)
 def get_message_context(message_id: str, before: int = 5, after: int = 5) -> dict[str, Any]:
     """Get context around a specific WhatsApp message.
 
@@ -331,7 +346,7 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> dic
     }
 
 
-@mcp.tool()
+@mcp.tool(title="Send a message", annotations=SENDS, meta=sends("message"))
 def send_message(
     recipient: str,
     message: str,
@@ -353,20 +368,15 @@ def send_message(
                         Only plain text is supported; media previews are not included.
 
     Returns:
-        A dictionary containing success status and a status message
+        A dictionary with success true and a status message. A send that failed is an error whose
+        `effect` says what happened: "none", nothing went out; "unknown", it may have gone out, so
+        do not send it again before checking the chat.
     """
-    # Validate input
-    if not recipient:
-        return {"success": False, "message": "Recipient must be provided"}
-
-    # Call the whatsapp_send_message function with the unified recipient parameter
-    success, status_message = whatsapp_send_message(
-        recipient, message, quoted_message_id, quoted_sender_jid, quoted_content
-    )
-    return {"success": success, "message": status_message}
+    status = whatsapp_send_message(recipient, message, quoted_message_id, quoted_sender_jid, quoted_content)
+    return {"success": True, "message": status}
 
 
-@mcp.tool()
+@mcp.tool(title="React to a message", annotations=SENDS, meta=sends())
 def send_reaction(
     recipient: str,
     message_id: str,
@@ -386,13 +396,15 @@ def send_reaction(
                     from_me is False so the bridge can build the correct WhatsApp key
 
     Returns:
-        A dictionary containing success status and a status message
+        A dictionary with success true and a status message. A send that failed is an error whose
+        `effect` says what happened: "none", nothing went out; "unknown", it may have gone out, so
+        do not send it again before checking the chat.
     """
-    success, status_message = whatsapp_send_reaction(recipient, message_id, emoji, from_me, sender_jid)
-    return {"success": success, "message": status_message}
+    status = whatsapp_send_reaction(recipient, message_id, emoji, from_me, sender_jid)
+    return {"success": True, "message": status}
 
 
-@mcp.tool()
+@mcp.tool(title="Send a file", annotations=SENDS, meta=sends())
 def send_file(recipient: str, media_path: str) -> dict[str, Any]:
     """Send a file such as a picture, raw audio, video or document via WhatsApp to the specified recipient. For group messages use the JID.
 
@@ -402,15 +414,14 @@ def send_file(recipient: str, media_path: str) -> dict[str, Any]:
         media_path: The absolute path to the media file to send (image, video, document)
 
     Returns:
-        A dictionary containing success status and a status message
+        A dictionary with success true and a status message. A send that failed is an error whose
+        `effect` says what happened: "none", nothing went out; "unknown", it may have gone out, so
+        do not send it again before checking the chat.
     """
-
-    # Call the whatsapp_send_file function
-    success, status_message = whatsapp_send_file(recipient, media_path)
-    return {"success": success, "message": status_message}
+    return {"success": True, "message": whatsapp_send_file(recipient, media_path)}
 
 
-@mcp.tool()
+@mcp.tool(title="Send a voice message", annotations=SENDS, meta=sends())
 def send_audio_message(recipient: str, media_path: str) -> dict[str, Any]:
     """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
 
@@ -420,13 +431,14 @@ def send_audio_message(recipient: str, media_path: str) -> dict[str, Any]:
         media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file)
 
     Returns:
-        A dictionary containing success status and a status message
+        A dictionary with success true and a status message. A send that failed is an error whose
+        `effect` says what happened: "none", nothing went out; "unknown", it may have gone out, so
+        do not send it again before checking the chat.
     """
-    success, status_message = whatsapp_audio_voice_message(recipient, media_path)
-    return {"success": success, "message": status_message}
+    return {"success": True, "message": whatsapp_audio_voice_message(recipient, media_path)}
 
 
-@mcp.tool()
+@mcp.tool(title="Download a file", annotations=SAVES)
 def download_media(message_id: str, chat_jid: str) -> CallToolResult:
     """Download the media of a received WhatsApp message.
 
@@ -448,7 +460,7 @@ def read_media(chat_jid: str, message_id: str) -> bytes:
     return media_files.read_bytes(message_id, chat_jid)
 
 
-@mcp.tool()
+@mcp.tool(title="Show an image", annotations=READS)
 def get_media_data(message_id: str, chat_jid: str) -> dict[str, Any]:
     """Return a message's image as a data: URL, for a rendered view to display.
 

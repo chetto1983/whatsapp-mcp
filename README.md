@@ -292,6 +292,33 @@ Send a voice message (automatically converts to Opus .ogg format).
 Converted audio is sent through the same media-path confinement as
 `send_file`.
 
+#### When a send fails
+
+`send_message`, `send_reaction`, `send_file` and `send_audio_message` answer a
+failure with an MCP tool error whose text is one JSON object:
+
+```json
+{
+  "outcome": "rejected",
+  "code": "not_connected",
+  "message": "Nothing was sent: WhatsApp is not connected.",
+  "effect": "none"
+}
+```
+
+- `effect: "none"`: nothing went out, and the call can be made again.
+- `effect: "unknown"` (with `outcome: "error"`): the bridge took the request and
+  gave no clear answer, so the message may have gone out. Check the chat before
+  sending it again.
+
+The message never repeats the recipient or the text. A send has five minutes to
+finish, enough for a 100 MB file at 5.4 Mbit/s; after that its effect is unknown.
+
+The four tools also declare, in `_meta`, which arguments name who receives the
+message (`recipient_fields`) and which are its text (`message_fields`, empty
+when there is none), so a client can show them and let the person correct the
+text before it goes.
+
 #### `download_media`
 
 Download the media of a received message.
@@ -610,7 +637,7 @@ flowchart LR
         HEALTH["/api/health"]
     end
 
-    subgraph MCPTools["MCP Tools (14 total)"]
+    subgraph MCPTools["MCP Tools (15 total)"]
         direction TB
         CONT["Contact Tools<br/>search_contacts, get_contact"]
         MSG["Message Tools<br/>list_messages, send_message, etc."]

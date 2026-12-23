@@ -57,6 +57,7 @@ py-modules = [
     "store_migration",
     "tenant_context",
     "tenant_gateway",
+    "tool_errors",
     "whatsapp",
     "whatsapp_actions",
     "whatsapp_common",

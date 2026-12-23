@@ -1,10 +1,26 @@
+import re
 import sys
 import threading
 import time
+from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
+import requests
 
-from tenant_gateway import DEFAULT_SUPERVISE_SEC, RuntimeRegistry, paired_tenants, supervise, supervise_interval
+import tenant_gateway
+import whatsapp_actions
+from tenant_context import TENANT_ID_HEADER
+from tenant_gateway import (
+    DEFAULT_SUPERVISE_SEC,
+    SEND_TIMEOUT_SECONDS,
+    RuntimeRegistry,
+    TenantGatewayHandler,
+    _free_port,
+    paired_tenants,
+    supervise,
+    supervise_interval,
+)
 
 TEST_IDENTITY = "11111111-1111-4111-8111-111111111111"
 BROKEN_IDENTITY = "22222222-2222-4222-8222-222222222222"
@@ -150,3 +166,110 @@ def test_supervise_interval_refuses_a_value_that_is_not_a_positive_whole_second(
     monkeypatch.setenv("WHATSAPP_GATEWAY_SUPERVISE_SEC", raw)
     with pytest.raises(ValueError, match="WHATSAPP_GATEWAY_SUPERVISE_SEC"):
         supervise_interval()
+
+
+# A bridge that reads the whole request and closes without an answer.
+SILENT_BRIDGE = f"""#!{sys.executable}
+import os, socket
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Bridge(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"{{}}")
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.close_connection = True
+        self.connection.shutdown(socket.SHUT_RDWR)
+
+    def log_message(self, *args):
+        pass
+
+HTTPServer(("127.0.0.1", int(os.environ["WHATSAPP_BRIDGE_PORT"])), Bridge).serve_forever()
+"""
+
+
+@pytest.fixture
+def gateway(tmp_path, monkeypatch):
+    """Post a send through a running gateway, whose bridge falls silent once it has the request."""
+    binary = tmp_path / "silent-bridge"
+    binary.write_text(SILENT_BRIDGE)
+    binary.chmod(0o755)
+    registry = RuntimeRegistry(tmp_path / "root", binary, TEST_BRIDGE_TOKEN)
+    monkeypatch.setattr(TenantGatewayHandler, "registry", registry, raising=False)
+    monkeypatch.setattr(TenantGatewayHandler, "token", TEST_BRIDGE_TOKEN, raising=False)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), TenantGatewayHandler)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+
+    def post(path):
+        return requests.post(
+            f"http://127.0.0.1:{server.server_address[1]}{path}",
+            json={"recipient": "12025551234", "message": "hi"},
+            headers={"Authorization": f"Bearer {TEST_BRIDGE_TOKEN}", TENANT_ID_HEADER: TEST_IDENTITY},
+            timeout=20,
+        )
+
+    post.registry = registry
+    yield post
+    server.shutdown()
+    server.server_close()
+    registry.close()
+
+
+# The MCP server reads these answers: a 503 that does not say whether the bridge got the request
+# makes a message that never left look like one that may have.
+@pytest.mark.parametrize("failure", [RuntimeError("did not start"), PermissionError("not executable")])
+def test_a_bridge_that_did_not_start_sent_nothing(gateway, monkeypatch, failure):
+    def fail(_identity):
+        raise failure
+
+    monkeypatch.setattr(gateway.registry, "get", fail)
+
+    answer = gateway("/api/send")
+
+    assert answer.status_code == 503
+    assert answer.json() == {"error": str(failure), "code": "bridge_unavailable", "effect": "none"}
+
+
+def test_a_bridge_that_refuses_the_connection_sent_nothing(gateway):
+    gateway.registry.get(TEST_IDENTITY).port = _free_port()
+
+    answer = gateway("/api/send")
+
+    assert answer.status_code == 503
+    assert (answer.json()["code"], answer.json()["effect"]) == ("bridge_unavailable", "none")
+
+
+def test_a_bridge_that_took_the_request_and_fell_silent_may_have_sent_it(gateway):
+    answer = gateway("/api/send")
+
+    assert answer.status_code == 503
+    assert answer.json()["effect"] == "unknown"
+
+
+def test_a_send_waits_longer_than_any_other_request(gateway, monkeypatch):
+    waited = {}
+    gateway.registry.get(TEST_IDENTITY)
+
+    def record(method, url, **kwargs):
+        waited[url.rsplit("/", 1)[1]] = kwargs["timeout"]
+        raise requests.ReadTimeout("read timed out")
+
+    monkeypatch.setattr(tenant_gateway.requests, "request", record)
+    # requests.post, which this test calls the gateway with, goes through requests.api.request.
+    for path in ("/api/send", "/api/react", "/api/download"):
+        assert gateway(path).json()["effect"] == "unknown"
+
+    assert waited == {"send": SEND_TIMEOUT_SECONDS, "react": SEND_TIMEOUT_SECONDS, "download": 65}
+
+
+def test_each_step_of_a_send_outlasts_the_one_below_it():
+    """The inner answer has to arrive first, or a send that worked is reported as unconfirmed."""
+    bridge = re.search(
+        r"sendWriteTimeout = (\d+) \* time\.Second",
+        (Path(__file__).parents[2] / "whatsapp-bridge" / "send_effect.go").read_text(encoding="utf-8"),
+    )
+
+    assert int(bridge.group(1)) < SEND_TIMEOUT_SECONDS < whatsapp_actions.SEND_TIMEOUT_SECONDS

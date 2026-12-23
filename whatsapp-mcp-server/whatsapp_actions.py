@@ -9,12 +9,38 @@ import requests
 
 import audio
 from tenant_context import TENANT_ID_HEADER, current_identity
+from tool_errors import SendError, never_connected
 
 WHATSAPP_API_BASE_URL = os.getenv("WHATSAPP_API_URL", "http://localhost:8081/api")
 
 # Above the tenant gateway's own 65 s (tenant_gateway.py), so the gateway's answer
 # arrives first; the bridge itself gives a media download 60 s to write.
 DOWNLOAD_TIMEOUT_SECONDS = 70
+
+# The same ladder for a send, a step above the gateway's 305 s and the bridge's 300 s. The
+# bridge answers only when WhatsApp has the message: whatsmeow waits up to 75 s for the
+# recipient's address and 75 s for the server's receipt, which leaves 150 s to upload, enough
+# for a 100 MB file at 5.4 Mbit/s. A lower limit would call a file that did go out unconfirmed.
+SEND_TIMEOUT_SECONDS = 310
+
+# The statuses the bridge and the gateway answer before they try to send anything.
+_REFUSED_STATUSES = frozenset({400, 401, 403, 404, 405})
+
+_UNCONFIRMED = (
+    "WhatsApp did not confirm this send, so it may have gone out. Do not send it again before checking the chat."
+)
+# By the code the bridge gives a send it did not make. Its own text names the recipient.
+_NOT_SENT = {
+    "refused": "Nothing was sent: the WhatsApp bridge refused the request. Check the recipient and the ids.",
+    "bridge_unavailable": "Nothing was sent: the WhatsApp bridge is not reachable.",
+    "not_connected": "Nothing was sent: WhatsApp is not connected.",
+    "invalid_recipient": "Nothing was sent: the recipient is not a phone number or a JID that WhatsApp accepts.",
+    "not_on_whatsapp": "Nothing was sent: the recipient is not on WhatsApp.",
+    "media_rejected": "Nothing was sent: the file is outside the folders in WHATSAPP_MEDIA_ROOTS, or unreadable.",
+    "media_not_uploaded": "Nothing was sent: the file could not be uploaded to WhatsApp.",
+    "not_sent": "Nothing was sent: the WhatsApp bridge could not prepare the message.",
+    "invalid_audio": "Nothing was sent: the file is not valid Ogg Opus audio.",
+}
 
 
 def _read_bridge_token() -> str:
@@ -31,113 +57,102 @@ def _bridge_headers() -> dict[str, str]:
     }
 
 
+def _refuse(message: str) -> SendError:
+    return SendError("invalid_arguments", message, "none")
+
+
+def _post_send(path: str, payload: dict[str, Any], sent_key: str) -> dict[str, Any]:
+    """Ask the bridge to send, and return its answer once it says `sent_key` is true.
+
+    Raises:
+        SendError: With effect `none` only when the bridge never got the request, refused it,
+            or says that it sent nothing. A bridge that took the request and gave no clear
+            answer may have sent it.
+    """
+    try:
+        headers = _bridge_headers()
+    except RuntimeError as exc:
+        raise SendError("not_configured", f"Nothing was sent: {exc}.", "none") from None
+    try:
+        response = requests.post(
+            f"{WHATSAPP_API_BASE_URL}{path}", json=payload, headers=headers, timeout=SEND_TIMEOUT_SECONDS
+        )
+    except requests.RequestException as exc:
+        if never_connected(exc):
+            raise SendError("bridge_unavailable", _NOT_SENT["bridge_unavailable"], "none") from None
+        raise SendError("unconfirmed", _UNCONFIRMED, "unknown") from None
+
+    try:
+        answer = response.json()
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict):
+        answer = {}
+    if response.status_code == 200 and answer.get(sent_key) is True:
+        return answer
+    if response.status_code in _REFUSED_STATUSES or answer.get("effect") == "none":
+        code = answer.get("code")
+        if not isinstance(code, str) or code not in _NOT_SENT:
+            code = "refused"
+        raise SendError(code, _NOT_SENT[code], "none")
+    raise SendError("unconfirmed", _UNCONFIRMED, "unknown")
+
+
+def _check_file(recipient: str, media_path: str) -> None:
+    if not recipient.strip():
+        raise _refuse("Recipient must be provided")
+    if not media_path:
+        raise _refuse("Media path must be provided")
+    if not os.path.isfile(media_path):
+        raise _refuse("Media file not found")
+
+
 def send_message(
     recipient: str,
     message: str,
     quoted_message_id: str = "",
     quoted_sender_jid: str = "",
     quoted_content: str = "",
-) -> tuple[bool, str]:
-    try:
-        # Validate input
-        if not recipient:
-            return False, "Recipient must be provided"
+) -> str:
+    """Send a text and return the bridge's status message; SendError when it failed."""
+    if not recipient.strip():
+        raise _refuse("Recipient must be provided")
+    if not message:
+        raise _refuse("Message must be provided")
 
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload: dict[str, Any] = {
-            "recipient": recipient,
-            "message": message,
-        }
-        if quoted_message_id:
-            payload["quoted_message_id"] = quoted_message_id
-            payload["quoted_sender_jid"] = quoted_sender_jid
-            payload["quoted_content"] = quoted_content
-
-        response = requests.post(url, json=payload, headers=_bridge_headers())
-
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-
-    except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
-    except Exception as e:
-        return False, f"Unexpected error: {str(e)}"
+    payload: dict[str, Any] = {
+        "recipient": recipient,
+        "message": message,
+    }
+    if quoted_message_id:
+        payload["quoted_message_id"] = quoted_message_id
+        payload["quoted_sender_jid"] = quoted_sender_jid
+        payload["quoted_content"] = quoted_content
+    return _post_send("/send", payload, "success").get("message", "Message sent")
 
 
-def send_file(recipient: str, media_path: str) -> tuple[bool, str]:
-    try:
-        # Validate input
-        if not recipient:
-            return False, "Recipient must be provided"
-
-        if not media_path:
-            return False, "Media path must be provided"
-
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
-
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {"recipient": recipient, "media_path": media_path}
-
-        response = requests.post(url, json=payload, headers=_bridge_headers())
-
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-
-    except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
-    except Exception as e:
-        return False, f"Unexpected error: {str(e)}"
+def send_file(recipient: str, media_path: str) -> str:
+    """Send a file and return the bridge's status message; SendError when it failed."""
+    _check_file(recipient, media_path)
+    payload = {"recipient": recipient, "media_path": media_path}
+    return _post_send("/send", payload, "success").get("message", "Message sent")
 
 
-def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
-    try:
-        # Validate input
-        if not recipient:
-            return False, "Recipient must be provided"
-
-        if not media_path:
-            return False, "Media path must be provided"
-
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
-
-        if not media_path.endswith(".ogg"):
-            try:
-                media_path = audio.convert_to_opus_ogg_temp(media_path)
-            except Exception as e:
-                return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
-
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {"recipient": recipient, "media_path": media_path}
-
-        response = requests.post(url, json=payload, headers=_bridge_headers())
-
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-
-    except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
-    except Exception as e:
-        return False, f"Unexpected error: {str(e)}"
+def send_audio_message(recipient: str, media_path: str) -> str:
+    """Send audio as a voice message, converted to Opus when it is not .ogg; SendError when it failed."""
+    _check_file(recipient, media_path)
+    if not media_path.endswith(".ogg"):
+        try:
+            media_path = audio.convert_to_opus_ogg_temp(media_path)
+        except Exception:
+            raise SendError(
+                "audio_not_converted",
+                "Nothing was sent: the audio could not be converted to Opus. ffmpeg may be missing; "
+                "send_file sends the file as it is.",
+                "none",
+            ) from None
+    payload = {"recipient": recipient, "media_path": media_path}
+    return _post_send("/send", payload, "success").get("message", "Message sent")
 
 
 def send_reaction(
@@ -146,7 +161,7 @@ def send_reaction(
     emoji: str,
     from_me: bool = False,
     sender_jid: str = "",
-) -> tuple[bool, str]:
+) -> str:
     """Send (or remove) a reaction to a WhatsApp message.
 
     Args:
@@ -158,39 +173,24 @@ def send_reaction(
                     when from_me is False so the bridge can build the correct key).
 
     Returns:
-        Tuple of (success, status_message).
+        The status message; SendError when the reaction failed.
     """
-    try:
-        if not recipient:
-            return False, "Recipient must be provided"
-        if not message_id:
-            return False, "Message ID must be provided"
+    if not recipient.strip():
+        raise _refuse("Recipient must be provided")
+    if not message_id:
+        raise _refuse("Message ID must be provided")
+    if recipient.endswith("@g.us") and not from_me and not sender_jid:
+        raise _refuse("sender_jid is required for group reactions when from_me is false")
 
-        url = f"{WHATSAPP_API_BASE_URL}/react"
-        payload: dict[str, Any] = {
-            "recipient": recipient,
-            "message_id": message_id,
-            "emoji": emoji,
-            "from_me": from_me,
-            "sender_jid": sender_jid,
-        }
-
-        response = requests.post(url, json=payload, headers=_bridge_headers())
-
-        if response.status_code == 200:
-            result = response.json()
-            if result.get("ok"):
-                return True, "Reaction sent"
-            return False, result.get("error", "Unknown error")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-
-    except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
-    except Exception as e:
-        return False, f"Unexpected error: {str(e)}"
+    payload: dict[str, Any] = {
+        "recipient": recipient,
+        "message_id": message_id,
+        "emoji": emoji,
+        "from_me": from_me,
+        "sender_jid": sender_jid,
+    }
+    _post_send("/react", payload, "ok")
+    return "Reaction sent"
 
 
 def download_media(message_id: str, chat_jid: str) -> str | None:
